@@ -1,0 +1,272 @@
+---
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: HelmRepository
+metadata:
+  name: gitlab
+  namespace: gitlab
+spec:
+  interval: 10m
+  url: https://charts.gitlab.io
+
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: gitlab
+  namespace: gitlab
+spec:
+  interval: 10m
+  # GitLab can take a while to start up for the first time, so give it up to 15 mins before deciding it failed.
+  timeout: 15m
+  chart:
+    spec:
+      chart: gitlab
+      version: 10.6.1 # gitlab@19.6.1
+      sourceRef:
+        kind: HelmRepository
+        name: gitlab
+
+  valuesFrom:
+    - kind: Secret
+      name: gitlab-secrets
+      valuesKey: values.yaml
+      optional: false
+    # See terraform/modules/spack/ses.tf
+    - kind: ConfigMap
+      name: gitlab-ses-config
+      valuesKey: values.yaml
+    # See terraform/modules/spack/gitlab_object_stores.tf
+    - kind: ConfigMap
+      name: gitlab-s3-bucket-config
+      valuesKey: values.yaml
+    # See terraform/modules/spack/gitlab_redis.tf
+    - kind: ConfigMap
+      name: gitlab-elasticache-config
+      valuesKey: values.yaml
+
+  values:
+    nodeSelector:
+      spack.io/node-pool: gitlab
+
+    global:
+      common:
+        labels: {}
+
+      operator:
+        enabled: false
+
+      edition: ee
+
+      hosts:
+        domain: spack.io
+        https: true
+        gitlab:
+          name: gitlab.spack.io
+        smartcard:
+          enabled: false
+        ssh: ssh.gitlab.spack.io
+
+      # ###########################
+      # These values, while often redundant, are necessary to ensure that the gitlab helm chart
+      # doesn't attempt to mount a volume that doesn't exist.
+      # See https://gitlab.com/gitlab-org/charts/gitlab/-/blob/master/templates/_certificates.tpl#L3-8
+      ingress:
+        enabled: false
+        configureCertmanager: false
+        class: none
+        tls:
+          enabled: false
+
+      gatewayApi:
+        enabled: false
+        configureCertmanager: false
+      # ###########################
+
+      gitlab:
+        license: {}
+
+      initialRootPassword: {}
+
+      # These are managed by a config map;
+      # see terraform/modules/spack/ses.tf
+      # email:
+      # smtp:
+
+      psql:
+        connectTimeout:
+        password:
+          secret: gitlab-secrets
+          key: postgres-password
+        port: 5432
+        database: gitlabhq_production
+        username: postgres
+
+      minio:
+        enabled: false
+
+      grafana:
+        enabled: false
+
+      kas:
+        enabled: false
+
+      registry:
+        enabled: false
+
+      appConfig:
+        smartcard:
+          enabled: false
+        lfs:
+          enabled: false
+        packages:
+          enabled: false
+        # The graphQL API can be slow to respond when querying for
+        # pipelines with many jobs, so we increase the timeout
+        # to 90 from its default of 30.
+        graphQlTimeout: 90
+
+      antiAffinity: hard
+    ### END OF GLOBAL SECTION
+
+    installCertmanager: false
+
+    prometheus:
+      install: false
+
+    nginx-ingress:
+      enabled: false
+
+    registry:
+      enabled: false
+
+    gitlab-runner:
+      install: false
+
+    gitlab:
+      ingress:
+        tls:
+          enabled: true
+      webservice:
+        ingress:
+          enabled: true
+          tls:
+            enabled: true
+            secretName: tls-gitlab-webservice
+        minReplicas: 4
+        maxReplicas: 32
+        deployment:
+          # Use a startupProbe to gate liveness/readiness until Puma finishes
+          # booting.
+          startupProbe:
+            httpGet:
+              path: /-/readiness
+              port: 8080
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            failureThreshold: 30  # Give Puma 5 minutes (30 * 10s) to boot
+            timeoutSeconds: 5
+          readinessProbe:
+            initialDelaySeconds: 0
+            periodSeconds: 5
+            timeoutSeconds: 5
+            successThreshold: 1
+            failureThreshold: 4   # Consider pod unready after 20 seconds (5 * 4)
+        resources:
+          # The `container!=""` filter is required to avoid double counting metrics.
+          # cpu:
+          #   sum by (pod) (rate(container_cpu_usage_seconds_total{namespace="gitlab", pod=~"gitlab-webservice-.*", container!=""}[5m]))
+          #   max(quantile_over_time(0.95, sum by (pod) (rate(container_cpu_usage_seconds_total{namespace="gitlab", pod=~"gitlab-webservice-.*", container!=""}[5m]))[7d:5m]))
+          # memory
+          #   sum by (pod) (container_memory_working_set_bytes{namespace="gitlab", pod=~"gitlab-webservice-.*", container!=""})
+          #   max(max_over_time(sum by (pod) (container_memory_working_set_bytes{namespace="gitlab", pod=~"gitlab-webservice-.*", container!=""})[7d:5m]))
+          limits:
+            cpu: 3
+            memory: 10G
+          requests:
+            cpu: 1500m
+            memory: 5G
+        nodeSelector:
+          spack.io/node-pool: gitlab
+      gitlab-exporter:
+        nodeSelector:
+          spack.io/node-pool: gitlab
+
+      gitlab-shell:
+        service:
+          type: LoadBalancer
+          annotations:
+            # Places the load balancer fronting gitlab-shell in the public
+            # subnets, so that ssh.gitlab[.staging].spack.io resolves to
+            # addresses reachable from outside the VPC and git clones over SSH
+            # work.
+            #
+            # terraform/modules/spack_gitlab/gitlab_ssh_dns.tf reads the load balancer
+            # hostname from this Service's status and points the DNS record at it.
+            service.beta.kubernetes.io/aws-load-balancer-scheme: internet-facing
+        resources:
+          requests:
+            cpu: 100m
+            memory: 300M
+        nodeSelector:
+          spack.io/node-pool: gitlab
+
+      sidekiq:
+        resources:
+          requests:
+            cpu: 2
+            memory: 6G
+        nodeSelector:
+          spack.io/node-pool: gitlab
+
+      toolbox:
+        resources:
+          requests:
+            cpu: 250m
+            memory: 350M
+        nodeSelector:
+          spack.io/node-pool: gitlab
+
+        replicas: 2
+        antiAffinityLabels:
+          matchLabels:
+            app: "gitaly"
+
+      gitaly:
+        # Memory limit only, so runaway git OOMs in-container instead of evicting gitaly
+        resources:
+          requests:
+            cpu: 4000m
+            memory: 26Gi
+          limits:
+            memory: 26Gi
+        # Priority class and fsGroupChangePolicy per https://docs.gitlab.com/administration/gitaly/kubernetes/
+        priorityClassName: gitlab-gitaly
+        securityContext:
+          fsGroupChangePolicy: OnRootMismatch
+        # Shorter than the default 25s, but long enough for most in-flight clones
+        gracefulRestartTimeout: 10
+        nodeSelector:
+          spack.io/node-pool: gitaly
+        tolerations:
+          - key: spack.io/gitaly
+            operator: Equal
+            value: "true"
+            effect: NoSchedule
+        metrics:
+          enabled: true
+          serviceMonitor:
+            enabled: true
+        extraEnv:
+          AWS_REQUEST_CHECKSUM_CALCULATION: "WHEN_REQUIRED"
+
+      migrations:
+        nodeSelector:
+          spack.io/node-pool: gitlab
+          # Don't risk a spot interruption partway through a database migration
+          karpenter.sh/capacity-type: on-demand
+
+    postgresql:
+      install: false
+
+    redis:
+      install: false

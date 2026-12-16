@@ -1,0 +1,75 @@
+name: Analytics Django App CI
+
+on:
+  pull_request:
+    paths:
+      - "analytics/**"
+
+jobs:
+  formatting:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: analytics/
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.13.5"
+          python-version: "3.13"
+
+      - name: Install requirements
+        run: uv sync --locked --extra dev
+
+      - name: Lint code
+        run: uv run tox -e lint
+
+  check-migrations:
+    services:
+      postgres:
+        image: postgres:latest
+        env:
+          POSTGRES_DB: django
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+      elasticsearch:
+        image: elasticsearch:7.17.28
+        env:
+          ES_JAVA_OPTS: "-Xms250m -Xmx750m"
+          discovery.type: single-node
+          xpack.security.enabled: "true"
+          ELASTIC_PASSWORD: elastic
+        ports:
+          - 9200:9200
+      redis:
+        image: redis:latest
+        ports:
+          - 6379:6379
+
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: analytics/
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.13.5"
+          python-version: "3.13"
+
+      - name: Install requirements
+        run: uv sync --locked --extra dev
+
+      - name: Provide default env vars for django
+        run: cat ./dev/.env.docker-compose >> $GITHUB_ENV
+
+      # This runs on pull requests and blocks until any necessary migrations have been created
+      - name: Check for Migrations
+        run: uv run ./manage.py makemigrations --check --noinput

@@ -1,0 +1,28 @@
+name: spack_ci_bridge
+
+on:
+  pull_request:
+    paths:
+      - images/gh-gl-sync/**
+
+jobs:
+  spack_ci_bridge:
+    runs-on: ubuntu-22.04
+    steps:
+    - uses: actions/checkout@v6
+    - uses: astral-sh/setup-uv@v7
+      with:
+        version: "0.13.5"
+    - name: dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends                        \
+          build-essential                                                      \
+          cmake                                                                \
+          git                                                                  \
+          openssh-client
+        uv sync --project images/gh-gl-sync --locked
+        echo "$PWD/images/gh-gl-sync/.venv/bin" >> $GITHUB_PATH
+    - name: test
+      run: |
+        ctest -VV -S .github/spack_ci_bridge.cmake

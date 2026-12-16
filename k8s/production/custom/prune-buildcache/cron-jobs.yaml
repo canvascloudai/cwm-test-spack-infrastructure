@@ -1,0 +1,58 @@
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: prune-buildcache-v3
+  namespace: custom
+spec:
+  suspend: true
+  # Run at midnight UTC on every even-numbered day of the month.
+  schedule: "0 0 2-30/2 * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      template:
+        metadata:
+          annotations:
+            # This is a long-running job, so we don't want to disrupt it
+            karpenter.sh/do-not-disrupt: "true"
+        spec:
+          serviceAccountName: prune-buildcache
+          restartPolicy: Never
+          containers:
+          - name: pruner
+            image: ghcr.io/spack/ci-prune-buildcache:0.0.16
+            imagePullPolicy: Always
+            resources:
+              requests:
+                cpu: "2" # observed peak ~1.2 cores; limit allows bursting for parallelism
+                memory: 4G  # observed peak ~1.1G; limit allows headroom for larger prunes
+                ephemeral-storage: "50G" # based on testing
+              limits:
+                cpu: "6"
+                memory: 6G  # observed 30-day peak ~1.2G
+            env:
+            - name: GITLAB_URL
+              value: "https://gitlab.spack.io"
+            - name: GITLAB_PROJECT
+              value: "spack/spack-packages"
+            - name: BUILDCACHE_URL
+              value: "s3://spack-binaries/develop"
+            - name: PRUNE_REF
+              value: "develop"
+            - name: PRUNE_SINCE_DAYS
+              value: "14"
+            - name: PR_BUILDCACHE_BUCKET
+              value: "spack-binaries-prs"
+            - name: GITHUB_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: gh-gl-sync
+                  key: github-public-repo-token
+            envFrom:
+              - configMapRef:
+                  name: python-scripts-sentry-config
+          nodeSelector:
+            spack.io/node-pool: base

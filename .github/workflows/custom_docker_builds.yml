@@ -1,0 +1,79 @@
+name: Build Docker Images
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - analytics/**
+      - images/**
+      - .github/workflows/custom_docker_builds.yml
+  pull_request:
+    branches:
+      - main
+    paths:
+      - analytics/**
+      - images/**
+      - .github/workflows/custom_docker_builds.yml
+
+jobs:
+  check-modified-dirs:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.dataStep.outputs.matrix }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - id: dataStep
+        run: |
+          echo "matrix"=$(.github/scripts/get_custom_image_build_matrix.sh) >> $GITHUB_OUTPUT
+        env:
+          EVENT_TYPE: ${{ github.event_name }}
+          COMMITS: ${{ toJSON(github.event.commits) }}
+
+
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    needs: check-modified-dirs
+    if: ${{ needs.check-modified-dirs.outputs.matrix  }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.check-modified-dirs.outputs.matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Log in to the Container registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+          logout: false
+
+      - name: Build ${{ (github.ref == 'refs/heads/main' && 'and push ') || '' }}${{ matrix.docker-image }}
+        id: docker-build-push
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: ${{ matrix.docker-image }}
+          file: ${{ matrix.docker-image }}/Dockerfile
+          push: ${{ github.ref == 'refs/heads/main' }} # only publish image on push to main
+          tags: ${{ matrix.image-tags }}
+          platforms: linux/amd64,linux/arm64
+
+      - name: Image digest
+        run: echo ${{ steps.docker-build-push.outputs.digest }}
